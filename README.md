@@ -2,7 +2,9 @@
 
 HPC Task Monitor is a native macOS application for a clear, manual view of your Slurm jobs over SSH. It is read-only: it does not submit, cancel, alter, poll in the background, or notify about jobs.
 
-![HPC Task Monitor icon](assets/AppIcon-1024.png)
+![HPC Task Monitor showing job filters, color-coded tags and details for a selected job](docs/images/dashboard.png)
+
+*Overview with simulated Slurm jobs. Select a row to see its status, project and notes.*
 
 ## What it shows
 
