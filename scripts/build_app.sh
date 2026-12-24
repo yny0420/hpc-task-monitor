@@ -12,11 +12,13 @@ BUILD_DIR="/private/tmp/hpc-task-monitor-universal"
 mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources" "${MODULE_CACHE}" "${BUILD_DIR}"
 cp "${ROOT}/app/Info.plist" "${CONTENTS}/Info.plist"
 cp "${ROOT}/assets/AppIcon.icns" "${CONTENTS}/Resources/AppIcon.icns"
+cp "${ROOT}/app/cluster_rates.json" "${CONTENTS}/Resources/cluster_rates.json"
 
 for ARCH in arm64 x86_64; do
     CLANG_MODULE_CACHE_PATH="${MODULE_CACHE}" \
     SWIFT_MODULECACHE_PATH="${MODULE_CACHE}" \
     xcrun swiftc \
+        -module-cache-path "${MODULE_CACHE}" \
         -target "${ARCH}-apple-macos14.0" \
         -swift-version 5 \
         -parse-as-library \
@@ -25,6 +27,8 @@ for ARCH in arm64 x86_64; do
         -framework AppKit \
         "${APP_SOURCE}" \
         "${BACKEND_SOURCE}" \
+        "${ROOT}/app/ResourceAccounting.swift" \
+        "${ROOT}/app/ResourceDashboardView.swift" \
         -o "${BUILD_DIR}/HPCTaskMonitor-${ARCH}"
 done
 

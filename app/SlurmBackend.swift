@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 
 struct ConnectionSettings: Codable, Equatable {
@@ -7,11 +8,55 @@ struct ConnectionSettings: Codable, Equatable {
     var sshUser = ""
     var slurmUser = ""
     var historyDays = 14
+    // Optional fields decode old v2 settings without losing the SSH configuration.
+    var profileName: String?
+    var account: String?
+    var storagePaths: String?
+    var quotaMount: String?
+    var quotaGroup: String?
+    var registryPath: String?
+    var registrySystem: String?
+
+    var displayName: String {
+        let title = profileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return title.isEmpty ? "\(slurmUser) @ \(host)" : title
+    }
+
+    var identity: String {
+        let components = [target, port, slurmUser, account ?? ""].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let bytes = (try? JSONEncoder().encode(components)) ?? Data()
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    var paths: [String] {
+        (storagePaths ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    var registryURL: URL? {
+        guard let path = registryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+    }
+
+    static func validRemotePath(_ value: String) -> Bool {
+        value.hasPrefix("/") && !value.contains("\n") && !value.contains("\r") && !value.contains("\0")
+    }
+
+    static func validAccount(_ value: String) -> Bool {
+        value.isEmpty || value.range(of: "^[A-Za-z0-9_][A-Za-z0-9_.-]*$", options: .regularExpression) != nil
+    }
 
     var isComplete: Bool {
         !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !slurmUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        (port.isEmpty || Int(port).map { (1...65535).contains($0) } == true)
+        (port.isEmpty || Int(port).map { (1...65535).contains($0) } == true) &&
+        !host.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("-") &&
+        !target.hasPrefix("-") && !target.contains(where: \.isWhitespace) &&
+        Self.validAccount(sshUser.trimmingCharacters(in: .whitespacesAndNewlines)) &&
+        Self.validAccount(slurmUser.trimmingCharacters(in: .whitespacesAndNewlines)) &&
+        Self.validAccount(account ?? "") && Self.validAccount(quotaGroup ?? "") &&
+        paths.count <= 8 && paths.allSatisfy(Self.validRemotePath) &&
+        ((quotaMount ?? "").isEmpty || Self.validRemotePath(quotaMount ?? "")) &&
+        (1...365).contains(historyDays)
     }
 
     var target: String {
@@ -54,7 +99,7 @@ enum SlurmBackend {
     private static let sacctFields = [
         "job_id_raw", "job_id", "job_name", "user", "priority", "state", "exit_code",
         "elapsed", "time_limit", "partition", "qos", "submit", "start", "end", "nodes",
-        "alloc_cpus", "req_cpus", "memory", "node_list", "work_dir", "req_tres", "alloc_tres"
+        "alloc_cpus", "req_cpus", "memory", "node_list", "work_dir", "req_tres", "alloc_tres", "elapsed_raw"
     ]
 
     private static let terminalStates: Set<String> = [
@@ -68,7 +113,14 @@ enum SlurmBackend {
     private static let runningStates: Set<String> = ["RUNNING", "COMPLETING", "CONFIGURING", "STAGE_OUT"]
     private static let pendingStates: Set<String> = ["PENDING", "SUSPENDED", "RESIZING"]
 
-    static func fetch(settings: ConnectionSettings, metadataURL: URL) throws -> DashboardPayload {
+    static func fetch(
+        settings: ConnectionSettings,
+        metadataURL: URL,
+        registryURL: URL?,
+        ratesURL: URL,
+        previousJobs: [Job] = [],
+        sshRunner: ((ConnectionSettings, String) throws -> String)? = nil
+    ) throws -> DashboardPayload {
         guard settings.isComplete else { throw SlurmBackendError.invalidSettings }
 
         let startDate = Calendar.current.date(byAdding: .day, value: -settings.historyDays, to: Date()) ?? Date()
@@ -77,27 +129,47 @@ enum SlurmBackend {
         let start = formatter.string(from: startDate)
         let user = shellQuote(settings.slurmUser.trimmingCharacters(in: .whitespacesAndNewlines))
 
+        let account = (settings.account ?? "").isEmpty ? "" : " -A " + shellQuote(settings.account!)
+        let paths = settings.paths.map(shellQuote).joined(separator: " ")
+        let quotaMount = settings.quotaMount ?? ""
+        let group = (settings.quotaGroup ?? "").isEmpty ? #""$(id -gn)""# : shellQuote(settings.quotaGroup!)
+        let personalQuota = quotaMount.isEmpty ? "echo 'Quota not configured'" : "if command -v lfs >/dev/null 2>&1; then bounded lfs quota -u \(user) \(shellQuote(quotaMount)) 2>&1 || true; else echo 'lfs unavailable'; fi"
+        let groupQuotaCommand = quotaMount.isEmpty ? "echo 'Quota not configured'" : "if command -v lfs >/dev/null 2>&1; then bounded lfs quota -g \(group) \(shellQuote(quotaMount)) 2>&1 || true; else echo 'lfs unavailable'; fi"
         let remoteCommand = """
         set -e
+        export LC_ALL=C
+        bounded() { if command -v timeout >/dev/null 2>&1; then timeout 8 "$@"; else echo 'timeout unavailable; optional storage probe skipped'; fi; }
         printf '__HPC_MONITOR_SQUEUE__\\n'
-        squeue -u \(user) -h -o "%i|%Q|%j|%u|%V|%S|%t|%T|%M|%l|%P|%q|%D|%C|%b|%m|%F|%K|%R|%Z|%o"
+        squeue -u \(user)\(account) -h -o "%i|%Q|%j|%u|%V|%S|%t|%T|%M|%l|%P|%q|%D|%C|%b|%m|%F|%K|%R|%Z|%o"
         printf '__HPC_MONITOR_SACCT__\\n'
-        sacct -u \(user) -S \(start) -n -P -X --format=JobIDRaw,JobID,JobName%64,User,Priority,State,ExitCode,Elapsed,Timelimit,Partition,QOS,Submit,Start,End,NNodes,AllocCPUS,ReqCPUS,ReqMem,NodeList,WorkDir%200,ReqTRES%120,AllocTRES%120
+        sacct -u \(user)\(account) -S \(start) -n -P -X --format=JobIDRaw%64,JobID%64,JobName%64,User,Priority,State,ExitCode,Elapsed,Timelimit,Partition,QOS,Submit,Start,End,NNodes,AllocCPUS,ReqCPUS,ReqMem,NodeList,WorkDir%200,ReqTRES%300,AllocTRES%300,ElapsedRaw
+        printf '__HPC_MONITOR_DF__\\n'
+        bounded df -Pk "$HOME" \(paths) 2>&1 || true
+        printf '__HPC_MONITOR_USER_QUOTA__\\n'
+        \(personalQuota)
+        printf '__HPC_MONITOR_GROUP_QUOTA__\\n'
+        \(groupQuotaCommand)
         printf '__HPC_MONITOR_TIME__\\n'
         date '+%Y-%m-%d %H:%M:%S %Z'
         """
 
-        let output = try runSSH(settings: settings, command: remoteCommand)
+        let output = try (sshRunner ?? runSSH)(settings, remoteCommand)
         guard
             let queueRange = output.range(of: "__HPC_MONITOR_SQUEUE__\n"),
             let accountingRange = output.range(of: "__HPC_MONITOR_SACCT__\n"),
+            let dfRange = output.range(of: "__HPC_MONITOR_DF__\n"),
+            let userQuotaRange = output.range(of: "__HPC_MONITOR_USER_QUOTA__\n"),
+            let groupQuotaRange = output.range(of: "__HPC_MONITOR_GROUP_QUOTA__\n"),
             let timeRange = output.range(of: "__HPC_MONITOR_TIME__\n"),
             queueRange.upperBound <= accountingRange.lowerBound,
-            accountingRange.upperBound <= timeRange.lowerBound
+            accountingRange.upperBound <= dfRange.lowerBound,
+            dfRange.upperBound <= userQuotaRange.lowerBound,
+            userQuotaRange.upperBound <= groupQuotaRange.lowerBound,
+            groupQuotaRange.upperBound <= timeRange.lowerBound
         else { throw SlurmBackendError.malformedResponse }
 
         let queueText = String(output[queueRange.upperBound..<accountingRange.lowerBound])
-        let accountingText = String(output[accountingRange.upperBound..<timeRange.lowerBound])
+        let accountingText = String(output[accountingRange.upperBound..<dfRange.lowerBound])
         let fetchedAt = String(output[timeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         var merged: [String: SlurmRecord] = [:]
 
@@ -121,53 +193,66 @@ enum SlurmBackend {
             merged[jobID] = (merged[jobID] ?? [:]).merging(row) { _, new in new }
         }
 
-        let metadata = readMetadata(at: metadataURL)
-        let jobs = groupRecords(Array(merged.values), metadata: metadata)
+        let (metadata, metadataNote) = readUnifiedMetadata(
+            localURL: metadataURL,
+            registryURL: registryURL,
+            settings: settings, previousJobs: previousJobs
+        )
+        let (book, rateError) = GPUPriceBook.load(ratesURL)
+        let jobs = groupRecords(Array(merged.values), metadata: metadata, rates: book)
+        let filesystems = ResourceAccounting.parseFilesystems(String(output[dfRange.upperBound..<userQuotaRange.lowerBound]))
+        let userQuota = ResourceAccounting.parseQuota(String(output[userQuotaRange.upperBound..<groupQuotaRange.lowerBound]), scope: "Personal")
+        let groupQuota = ResourceAccounting.parseQuota(String(output[groupQuotaRange.upperBound..<timeRange.lowerBound]), scope: (settings.quotaGroup ?? "").isEmpty ? "Primary group" : "Configured group")
+        var storageNotes: [String] = []
+        if filesystems.isEmpty { storageNotes.append("Filesystem capacity unavailable.") }
+        if quotaMount.isEmpty { storageNotes.append("Lustre quota monitoring is disabled. Set a mount path in Connection Settings to enable it.") }
+        else {
+            if userQuota == nil { storageNotes.append("Personal quota unavailable; no private usage inferred from df.") }
+            if groupQuota == nil { storageNotes.append("Group quota unavailable; no group usage inferred from df.") }
+        }
+        let resources = ClusterResourceSnapshot(filesystems: filesystems, quotas: [userQuota, groupQuota].compactMap { $0 }, storageNotes: storageNotes, rateNote: "Rates are configured locally for this profile. Estimates are not official invoices.", rateError: rateError, metadataNote: metadataNote, currency: book?.currency)
         let now = ISO8601DateFormatter().string(from: Date())
-        return DashboardPayload(fetchedAt: fetchedAt, generatedAt: now, days: settings.historyDays, jobs: jobs)
+        return DashboardPayload(fetchedAt: fetchedAt, generatedAt: now, days: settings.historyDays, jobs: jobs, resources: resources)
     }
 
     private static func runSSH(settings: ConnectionSettings, command: String) throws -> String {
         let process = Process()
-        let stdout = Pipe()
-        let stderr = Pipe()
+        // A persistent SSH control master can inherit pipe file descriptors even
+        // after the foreground ssh process exits. Private temporary output files
+        // avoid waiting for EOF from unrelated inherited descriptors.
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("hpc-monitor-ssh-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let stdoutURL = scratch.appendingPathComponent("stdout")
+        let stderrURL = scratch.appendingPathComponent("stderr")
+        guard FileManager.default.createFile(atPath: stdoutURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
+              FileManager.default.createFile(atPath: stderrURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw SlurmBackendError.sshFailed("Could not create temporary SSH output files.")
+        }
+        let stdout = try FileHandle(forWritingTo: stdoutURL)
+        let stderr = try FileHandle(forWritingTo: stderrURL)
+        defer { try? stdout.close(); try? stderr.close() }
         var arguments = [
             "-n", "-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0",
             "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=2"
         ]
-        if !settings.port.isEmpty {
-            arguments += ["-p", settings.port]
-        }
-        arguments += [settings.target, "bash", "-lc", shellQuote(command)]
-
+        if !settings.port.isEmpty { arguments += ["-p", settings.port] }
+        arguments += ["--", settings.target, "bash", "-lc", shellQuote(command)]
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         process.arguments = arguments
         process.standardOutput = stdout
         process.standardError = stderr
-        var outputData = Data()
-        var errorData = Data()
-        do {
-            try process.run()
-            let readers = DispatchGroup()
-            readers.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                outputData = stdout.fileHandleForReading.readDataToEndOfFile()
-                readers.leave()
-            }
-            readers.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                errorData = stderr.fileHandleForReading.readDataToEndOfFile()
-                readers.leave()
-            }
-            process.waitUntilExit()
-            readers.wait()
-        } catch {
-            throw SlurmBackendError.sshFailed("Could not start SSH: \(error.localizedDescription)")
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        do { try process.run() }
+        catch { throw SlurmBackendError.sshFailed("Could not start SSH: \(error.localizedDescription)") }
+        if finished.wait(timeout: .now() + 120) == .timedOut {
+            if process.isRunning { process.terminate() }
+            throw SlurmBackendError.sshFailed("SSH refresh timed out after 120 seconds. Check connection and refresh again. No cluster jobs were changed.")
         }
-
-        let output = String(data: outputData, encoding: .utf8) ?? ""
-        let error = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let output = String(data: try Data(contentsOf: stdoutURL), encoding: .utf8) ?? ""
+        let error = String(data: try Data(contentsOf: stderrURL), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard process.terminationStatus == 0 else {
             let detail = error.isEmpty ? "SSH exited with status \(process.terminationStatus)." : error
             throw SlurmBackendError.sshFailed(detail)
@@ -217,8 +302,26 @@ enum SlurmBackend {
         return result
     }
 
-    private static func readMetadata(at url: URL) -> [String: SlurmRecord] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
+    // Avoid letting a cloud placeholder, OS access prompt, or unavailable
+    // Documents volume stall scheduler refresh. The helper has the same app
+    // access scope; no permissions are changed. Local cached metadata is used.
+    private static func readMetadata(at url: URL, bounded: Bool = false) -> [String: SlurmRecord]? {
+        let content: String?
+        if bounded {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hpc-monitor-metadata-" + UUID().uuidString, isDirectory: true)
+            do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) } catch { return nil }
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let out = folder.appendingPathComponent("registry.tsv")
+            guard FileManager.default.createFile(atPath: out.path, contents: nil, attributes: [.posixPermissions: 0o600]), let handle = try? FileHandle(forWritingTo: out) else { return nil }
+            defer { try? handle.close() }
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/cat"); p.arguments = [url.path]; p.standardOutput = handle; p.standardError = FileHandle.nullDevice
+            let done = DispatchSemaphore(value: 0); p.terminationHandler = { _ in done.signal() }
+            do { try p.run() } catch { return nil }
+            guard done.wait(timeout: .now()+5) == .success else { if p.isRunning { p.terminate() }; return nil }
+            guard p.terminationStatus == 0 else { return nil }
+            content = try? String(contentsOf: out, encoding: .utf8)
+        } else { content = try? String(contentsOf: url, encoding: .utf8) }
+        guard let text = content else { return nil }
         let lines = text.split(whereSeparator: \Character.isNewline).map(String.init)
         guard let header = lines.first else { return [:] }
         let fields = header.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
@@ -232,10 +335,64 @@ enum SlurmBackend {
         return result
     }
 
-    private static func groupRecords(_ records: [SlurmRecord], metadata: [String: SlurmRecord]) -> [Job] {
+    private static func readUnifiedMetadata(
+        localURL: URL,
+        registryURL: URL?,
+        settings: ConnectionSettings,
+        previousJobs: [Job]
+    ) -> ([String: SlurmRecord], String?) {
+        var result: [String: SlurmRecord] = [:]
+        for job in previousJobs {
+            let fallback: SlurmRecord = ["purpose":job.purpose,"project":job.projectPath,"input_path":job.inputPath,"output_path":job.outputPath,"script_path":job.scriptPath,"work_dir":job.workDir,"notes":job.notes,"conversation":job.conversation ?? "","thread_id":job.threadID ?? "","route":job.route ?? "","task_type":job.taskType ?? "","registry_updated_at":job.registryUpdatedAt ?? "","stdout":job.stdout,"stderr":job.stderr]
+            result[job.jobID] = fallback.filter { !["", "-", "Unregistered", "Not recorded", "Not available from Slurm"].contains($0.value) }
+        }
+        let localRows = readMetadata(at: localURL, bounded: true)
+        for (id, row) in localRows ?? [:] { result[id] = (result[id] ?? [:]).merging(row) { old, new in new.isEmpty ? old : new } }
+        guard let registryURL else {
+            return (result, localRows == nil ? "Local metadata could not be read; cached context retained." : nil)
+        }
+        let root = registryURL.deletingLastPathComponent().deletingLastPathComponent()
+        guard let rows = readMetadata(at: registryURL, bounded: true) else { return (result, "Unified registry could not be read within 5 seconds. Existing job context retained from the last snapshot/local table; resource data is current.") }
+        for (jobID, registryRow) in rows {
+            guard registrySystemMatches(registryRow["system"], settings: settings) else { continue }
+            let rawProject = clean(registryRow["project"]) ?? ""
+            let projectPath = rawProject.hasPrefix("/")
+                ? rawProject
+                : root.appendingPathComponent(rawProject).path
+            let mapped: SlurmRecord = [
+                "purpose": clean(registryRow["summary"]) ?? "",
+                "project": projectPath,
+                "input_path": clean(registryRow["script_input"]) ?? "",
+                "output_path": clean(registryRow["output_path"]) ?? "",
+                "script_path": clean(registryRow["script_input"]) ?? "",
+                "work_dir": clean(registryRow["remote_workdir"]) ?? "",
+                "notes": clean(registryRow["notes"]) ?? "",
+                "conversation": clean(registryRow["conversation"]) ?? "",
+                "thread_id": clean(registryRow["thread_id"]) ?? "",
+                "route": clean(registryRow["route"]) ?? "",
+                "task_type": clean(registryRow["task_type"]) ?? "",
+                "registry_updated_at": clean(registryRow["updated_at"]) ?? ""
+            ]
+            result[jobID] = (result[jobID] ?? [:]).merging(mapped) { local, registry in
+                registry.isEmpty ? local : registry
+            }
+        }
+        return (result, localRows == nil ? "Local metadata table could not be read; cached context and current registry used." : nil)
+    }
+
+    private static func registrySystemMatches(
+        _ registrySystem: String?,
+        settings: ConnectionSettings
+    ) -> Bool {
+        // A shared registry must be explicitly scoped, rather than guessing from a host name.
+        guard let expected = clean(settings.registrySystem) else { return clean(registrySystem) == nil }
+        return clean(registrySystem)?.lowercased() == expected.lowercased()
+    }
+
+    private static func groupRecords(_ records: [SlurmRecord], metadata: [String: SlurmRecord], rates: GPUPriceBook?) -> [Job] {
         let groups = Dictionary(grouping: records) { rootJobID($0["job_id", default: "UNKNOWN"]) }
         let severity = ["error": 0, "running": 1, "pending": 2, "unknown": 3, "cancelled": 4, "ended": 5, "success": 6]
-        return groups.map { summarize(jobID: $0.key, records: $0.value, metadata: metadata[$0.key] ?? [:]) }
+        return groups.map { summarize(jobID: $0.key, records: $0.value, metadata: metadata[$0.key] ?? [:], rates: rates) }
             .sorted {
                 let left = severity[$0.statusKey, default: 9]
                 let right = severity[$1.statusKey, default: 9]
@@ -244,7 +401,7 @@ enum SlurmBackend {
             }
     }
 
-    private static func summarize(jobID: String, records input: [SlurmRecord], metadata: SlurmRecord) -> Job {
+    private static func summarize(jobID: String, records input: [SlurmRecord], metadata: SlurmRecord, rates: GPUPriceBook?) -> Job {
         let records = input.sorted {
             ($0["submit", default: ""], $0["job_id", default: ""]) >
             ($1["submit", default: ""], $1["job_id", default: ""])
@@ -309,10 +466,15 @@ enum SlurmBackend {
             purpose: clean(metadata["purpose"]) ?? "Unregistered",
             project: projectPath.isEmpty ? "Unidentified" : URL(fileURLWithPath: projectPath).lastPathComponent,
             projectPath: projectPath,
+            conversation: clean(metadata["conversation"]),
+            threadID: clean(metadata["thread_id"]),
+            route: clean(metadata["route"]),
+            taskType: clean(metadata["task_type"]),
+            registryUpdatedAt: clean(metadata["registry_updated_at"]),
             inputPath: clean(metadata["input_path"]) ?? "Unregistered",
             outputPath: clean(metadata["output_path"]) ?? "Unregistered",
             scriptPath: scriptPath,
-            workDir: chooseValue(records, key: "work_dir") ?? "Not recorded",
+            workDir: clean(metadata["work_dir"]) ?? chooseValue(records, key: "work_dir") ?? "Not recorded",
             stdout: clean(metadata["stdout"]) ?? "Not available from Slurm",
             stderr: clean(metadata["stderr"]) ?? "Not available from Slurm",
             notes: clean(metadata["notes"]) ?? "",
@@ -334,7 +496,8 @@ enum SlurmBackend {
             nodeOrReason: (hasRunning ? activeNodes : (!reasons.isEmpty ? reasons : nodeValues)).joined(separator: ", ").nilIfEmpty ?? "-",
             reqTres: chooseValue(records, key: "req_tres") ?? "-",
             allocTres: chooseValue(records, key: "alloc_tres") ?? "-",
-            memberCount: records.count
+            memberCount: records.count,
+            gpuCost: ResourceAccounting.estimate(records: records, rates: rates)
         )
     }
 

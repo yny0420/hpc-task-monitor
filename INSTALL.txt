@@ -1,33 +1,27 @@
-HPC Task Monitor 2.4
-====================
+HPC Task Monitor 3.0.0
+======================
 
-Requirements
-------------
-- macOS 14 or later (Apple silicon or Intel)
-- An SSH alias or host that already works in Terminal
-- SSH key-based authentication
-- Slurm commands (squeue and sacct) available on the login node
+Requirements: macOS 14+, working OpenSSH access to a Slurm login node,
+squeue and sacct, and Bash. GNU timeout and df are needed for optional
+storage monitoring; lfs is only needed for optional Lustre quotas.
 
-Install
--------
-1. Drag "HPC Task Monitor" to the Applications folder.
-2. Because this community build is not notarized, first launch it by
-   Control-clicking the app in Applications and choosing Open.
-3. Enter your SSH host or alias and your Slurm username.
-4. Leave SSH Port and SSH Username blank when they are already defined in
-   ~/.ssh/config.
-5. Click Save & Refresh.
+1. Drag HPC Task Monitor to Applications.
+2. This community build is ad-hoc signed, not notarized. Open it using
+   the applicable macOS security approval for this trusted release.
+3. Test your authorized SSH alias in Terminal first.
+4. In Connection Settings, name your profile, enter the SSH alias or
+   host and Slurm username; fill port/SSH username/account as required.
+5. Add optional absolute remote storage paths (one per line), a Lustre
+   quota mount and group, and an optional local registry TSV/system label.
+6. Save & Refresh. Use the saved profiles picker to switch clusters.
+7. In GPU Costs & Storage, use Edit Rates to enter the local currency
+   and exact partition prices, based on your institution's billing schedule.
+   No GPU prices are bundled. Unknown charges are not estimated.
 
-The app never asks for or stores an SSH password. It only runs read-only
-squeue, sacct and date commands when you manually refresh.
-
-Metadata
---------
-Slurm cannot know the scientific purpose of a job or the meaning of its file
-paths. Use "Open Metadata Table" for that context, and use "Manage Tags" to
-create color-coded task lists, special-focus jobs, and local notes. Each Mac
-account keeps its own data in:
-
-~/Library/Application Support/HPC Task Monitor/
-
-This folder is not included in the DMG and is not shared with other users.
+The app is read-only on the cluster. No passwords or keys are stored,
+no jobs are submitted/cancelled, and no directory scans occur.
+Each profile keeps its rates, metadata, tags, notes and snapshot separately
+under ~/Library/Application Support/HPC Task Monitor/profiles/.
+Upgrading from 2.x retains the old files and copies the original profile's
+data; re-enter optional registry and storage settings for that profile.
+See README.md on GitHub for detailed configuration and limitations.

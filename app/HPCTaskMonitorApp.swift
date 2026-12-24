@@ -20,6 +20,11 @@ struct Job: Codable, Identifiable, Hashable {
     let purpose: String
     let project: String
     let projectPath: String
+    let conversation: String?
+    let threadID: String?
+    let route: String?
+    let taskType: String?
+    let registryUpdatedAt: String?
     let inputPath: String
     let outputPath: String
     let scriptPath: String
@@ -46,6 +51,7 @@ struct Job: Codable, Identifiable, Hashable {
     let reqTres: String
     let allocTres: String
     let memberCount: Int
+    var gpuCost: GPUCostEstimate? = nil
 
     enum CodingKeys: String, CodingKey {
         case jobID = "job_id"
@@ -62,6 +68,11 @@ struct Job: Codable, Identifiable, Hashable {
         case purpose
         case project
         case projectPath = "project_path"
+        case conversation
+        case threadID = "thread_id"
+        case route
+        case taskType = "task_type"
+        case registryUpdatedAt = "registry_updated_at"
         case inputPath = "input_path"
         case outputPath = "output_path"
         case scriptPath = "script_path"
@@ -88,6 +99,7 @@ struct Job: Codable, Identifiable, Hashable {
         case reqTres = "req_tres"
         case allocTres = "alloc_tres"
         case memberCount = "member_count"
+        case gpuCost = "gpu_cost"
     }
 
     var displaySubmit: String { submit.replacingOccurrences(of: "T", with: " ") }
@@ -106,6 +118,14 @@ struct Job: Codable, Identifiable, Hashable {
     }
 
     var displayPurpose: String { translatedPlaceholder(purpose) }
+    var displayConversation: String { registeredValue(conversation) }
+    var displayThreadID: String { registeredValue(threadID) }
+    var displayRoute: String { registeredValue(route) }
+    var displayTaskType: String { registeredValue(taskType) }
+    var displayRegistryUpdatedAt: String { registeredValue(registryUpdatedAt) }
+    var conversationKey: String {
+        cleanOptional(threadID) ?? cleanOptional(conversation) ?? "__unregistered__"
+    }
     var displayInputPath: String { translatedPlaceholder(inputPath) }
     var displayOutputPath: String { translatedPlaceholder(outputPath) }
     var displayScriptPath: String { translatedPlaceholder(scriptPath) }
@@ -123,6 +143,15 @@ struct Job: Codable, Identifiable, Hashable {
         if value.hasPrefix("Slurm 当前查询未提供") { return "Not available from Slurm" }
         return value
     }
+
+    private func cleanOptional(_ value: String?) -> String? {
+        let cleaned = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private func registeredValue(_ value: String?) -> String {
+        cleanOptional(value) ?? "Unregistered"
+    }
 }
 
 
@@ -131,12 +160,14 @@ struct DashboardPayload: Codable {
     let generatedAt: String
     let days: Int
     let jobs: [Job]
+    var resources: ClusterResourceSnapshot? = nil
 
     enum CodingKeys: String, CodingKey {
         case fetchedAt = "fetched_at"
         case generatedAt = "generated_at"
         case days
         case jobs
+        case resources
     }
 }
 
@@ -218,8 +249,16 @@ struct JobAnnotation: Codable, Hashable {
 }
 
 
+struct ConversationGroup: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let count: Int
+}
+
+
 enum SidebarSelection: Hashable {
     case status(StatusFilter)
+    case conversation(String)
     case focus
     case tag(UUID)
 }
@@ -227,38 +266,81 @@ enum SidebarSelection: Hashable {
 
 final class MonitorStore: ObservableObject {
     @Published var jobs: [Job] = []
+    @Published var resources: ClusterResourceSnapshot?
     @Published var fetchedAt = "Not refreshed"
     @Published var days = 14
     @Published var isRefreshing = false
     @Published var errorMessage: String?
     @Published var settings: ConnectionSettings
+    @Published private(set) var profiles: [ConnectionSettings] = []
     @Published var tags: [TaskTag] = []
     @Published private var annotations: [String: JobAnnotation] = [:]
 
     let rootURL: URL
     private var didInitialRefresh = false
-    private let settingsKey = "connectionSettings.v2"
+    private let settingsKey = "connectionSettings.v3"
+    private let profilesKey = "clusterProfiles.v3"
 
-    init() {
-        rootURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private let defaults: UserDefaults
+
+    init(root: URL? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        rootURL = root ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("HPC Task Monitor", isDirectory: true)
-        if let data = UserDefaults.standard.data(forKey: settingsKey),
-           let saved = try? JSONDecoder().decode(ConnectionSettings.self, from: data) {
+        let decoder = JSONDecoder()
+        if let data = defaults.data(forKey: profilesKey),
+           let saved = try? decoder.decode([ConnectionSettings].self, from: data) { profiles = saved }
+        if let data = defaults.data(forKey: settingsKey),
+           let saved = try? decoder.decode(ConnectionSettings.self, from: data) {
             settings = saved
-            days = saved.historyDays
-        } else {
-            settings = ConnectionSettings()
+        } else if let data = defaults.data(forKey: "connectionSettings.v2"),
+                  let legacy = try? decoder.decode(ConnectionSettings.self, from: data), legacy.isComplete {
+            settings = legacy
+            // Copy old data only to the original connection's new private namespace.
+            // The old installation and files remain intact.
+            do {
+                try FileManager.default.createDirectory(at: profileURL, withIntermediateDirectories: true)
+                for name in ["job_metadata.tsv", "cluster_rates.json", "jobs.json", "task_tags.json", "job_annotations.json"] {
+                    let src = rootURL.appendingPathComponent(name)
+                    let dst = profileURL.appendingPathComponent(name)
+                    if FileManager.default.fileExists(atPath: src.path), !FileManager.default.fileExists(atPath: dst.path) {
+                        try FileManager.default.copyItem(at: src, to: dst)
+                    }
+                }
+                persistSettings()
+            } catch { errorMessage = "Legacy settings migration incomplete: \(error.localizedDescription)" }
+        } else { settings = ConnectionSettings() }
+        days = settings.historyDays
+        if settings.isComplete {
+            try? ensureStorage()
+            loadAnnotations()
+            loadSnapshot()
         }
-        try? ensureStorage()
-        loadAnnotations()
-        loadSnapshot()
     }
 
-    var metadataURL: URL { rootURL.appendingPathComponent("job_metadata.tsv") }
-    private var snapshotURL: URL { rootURL.appendingPathComponent("jobs.json") }
-    private var tagsURL: URL { rootURL.appendingPathComponent("task_tags.json") }
-    private var annotationsURL: URL { rootURL.appendingPathComponent("job_annotations.json") }
+    var profileURL: URL { rootURL.appendingPathComponent("profiles", isDirectory: true).appendingPathComponent(settings.identity, isDirectory: true) }
+    var metadataURL: URL { profileURL.appendingPathComponent("job_metadata.tsv") }
+    var registryURL: URL? { settings.registryURL }
+    var ratesURL: URL { profileURL.appendingPathComponent("cluster_rates.json") }
+    private var snapshotURL: URL { profileURL.appendingPathComponent("jobs.json") }
+    private var tagsURL: URL { profileURL.appendingPathComponent("task_tags.json") }
+    private var annotationsURL: URL { profileURL.appendingPathComponent("job_annotations.json") }
     var hasValidSettings: Bool { settings.isComplete }
+    var conversationGroups: [ConversationGroup] {
+        Dictionary(grouping: jobs, by: \.conversationKey)
+            .map { key, values in
+                ConversationGroup(
+                    id: key,
+                    name: values.first?.displayConversation ?? "Unregistered",
+                    count: values.count
+                )
+            }
+            .sorted {
+                if $0.id == "__unregistered__" { return false }
+                if $1.id == "__unregistered__" { return true }
+                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
+    }
 
     func initialRefresh() {
         guard !didInitialRefresh else { return }
@@ -280,17 +362,30 @@ final class MonitorStore: ObservableObject {
         isRefreshing = true
         errorMessage = nil
         let activeSettings = settings
+        let previousJobs = jobs
+        let metadata = metadataURL
+        let registry = registryURL
+        let rates = ratesURL
+        let snapshot = snapshotURL
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let payload = try SlurmBackend.fetch(settings: activeSettings, metadataURL: self.metadataURL)
-                try self.appendMissingMetadataRows(for: payload.jobs)
+                let payload = try SlurmBackend.fetch(
+                    settings: activeSettings,
+                    metadataURL: metadata,
+                    registryURL: registry,
+                    ratesURL: rates,
+                    previousJobs: previousJobs
+                )
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                try encoder.encode(payload).write(to: self.snapshotURL, options: .atomic)
+                try encoder.encode(payload).write(to: snapshot, options: .atomic)
+                // Keep profile switching disabled until files for this refresh have been written.
+                if payload.resources?.metadataNote == nil { try? self.appendMissingMetadataRows(for: payload.jobs, at: metadata) }
                 DispatchQueue.main.async {
                     self.isRefreshing = false
                     self.jobs = payload.jobs
+                    self.resources = payload.resources
                     self.fetchedAt = payload.fetchedAt
                     self.days = payload.days
                     self.errorMessage = nil
@@ -304,12 +399,35 @@ final class MonitorStore: ObservableObject {
         }
     }
 
-    func saveSettings(_ newSettings: ConnectionSettings) {
+    private func persistSettings() {
+        profiles.removeAll { $0.identity == settings.identity }
+        profiles.append(settings)
+        let encoder = JSONEncoder()
+        if let data = try? encoder.encode(settings) { defaults.set(data, forKey: settingsKey) }
+        if let data = try? encoder.encode(profiles) { defaults.set(data, forKey: profilesKey) }
+    }
+
+    @discardableResult
+    func saveSettings(_ newSettings: ConnectionSettings) -> Bool {
+        guard !isRefreshing, newSettings.isComplete else { return false }
+        let changed = settings.identity != newSettings.identity
+        let oldSettings = settings
         settings = newSettings
-        days = newSettings.historyDays
-        if let data = try? JSONEncoder().encode(newSettings) {
-            UserDefaults.standard.set(data, forKey: settingsKey)
+        do { try ensureStorage() }
+        catch {
+            settings = oldSettings
+            errorMessage = "Could not create profile storage: \(error.localizedDescription)"
+            return false
         }
+        if changed {
+            jobs = []; resources = nil; tags = []; annotations = [:]
+            fetchedAt = "Not refreshed"; errorMessage = nil
+            loadAnnotations()
+            loadSnapshot()
+        }
+        days = newSettings.historyDays
+        persistSettings()
+        return true
     }
 
     func loadSnapshot() {
@@ -317,6 +435,7 @@ final class MonitorStore: ObservableObject {
         do {
             let payload = try JSONDecoder().decode(DashboardPayload.self, from: Data(contentsOf: snapshotURL))
             jobs = payload.jobs
+            resources = payload.resources
             fetchedAt = payload.fetchedAt
             days = payload.days
             errorMessage = nil
@@ -328,6 +447,12 @@ final class MonitorStore: ObservableObject {
     func openMetadata() {
         try? ensureStorage()
         NSWorkspace.shared.open(metadataURL)
+    }
+
+    func openRegistry() {
+        guard let registryURL else { return }
+        let markdown = registryURL.deletingPathExtension().appendingPathExtension("md")
+        NSWorkspace.shared.open(FileManager.default.fileExists(atPath: markdown.path) ? markdown : registryURL)
     }
 
     func annotation(for jobID: String) -> JobAnnotation {
@@ -404,15 +529,21 @@ final class MonitorStore: ObservableObject {
     }
 
     private func ensureStorage() throws {
-        try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: profileURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if !FileManager.default.fileExists(atPath: ratesURL.path) {
+            if let bundled = Bundle.main.url(forResource: "cluster_rates", withExtension: "json") {
+                try FileManager.default.copyItem(at: bundled, to: ratesURL)
+            } else {
+                try Data("{\"currency\":\"USD\",\"partitions\":{}}".utf8).write(to: ratesURL, options: .atomic)
+            }
+        }
         if !FileManager.default.fileExists(atPath: metadataURL.path) {
             let header = "job_id\tpurpose\tproject\tinput_path\toutput_path\tscript_path\tnotes\n"
             try header.write(to: metadataURL, atomically: true, encoding: .utf8)
         }
     }
 
-    private func appendMissingMetadataRows(for jobs: [Job]) throws {
-        try ensureStorage()
+    private func appendMissingMetadataRows(for jobs: [Job], at metadataURL: URL) throws {
         let existingText = try String(contentsOf: metadataURL, encoding: .utf8)
         let lines = existingText.split(whereSeparator: \Character.isNewline).map(String.init)
         let fields = lines.first?.split(separator: "\t", omittingEmptySubsequences: false).map(String.init) ?? []
@@ -450,10 +581,12 @@ struct ConnectionSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: MonitorStore
     @State private var draft: ConnectionSettings
+    @State private var profileSelection = ""
 
     init(store: MonitorStore) {
         self.store = store
         _draft = State(initialValue: store.settings)
+        _profileSelection = State(initialValue: store.settings.isComplete ? store.settings.identity : "")
     }
 
     var body: some View {
@@ -465,32 +598,55 @@ struct ConnectionSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            HStack {
+                Picker("Saved profiles", selection: $profileSelection) {
+                    Text("New profile").tag("")
+                    ForEach(store.profiles, id: \.identity) { profile in Text(profile.displayName).tag(profile.identity) }
+                }
+                .onChange(of: profileSelection) { _, id in
+                    draft = store.profiles.first { $0.identity == id } ?? ConnectionSettings()
+                }
+                Button("New") { profileSelection = ""; draft = ConnectionSettings() }
+            }
             Form {
-                TextField("SSH Host or Alias", text: $draft.host, prompt: Text("hpc.example.edu or cluster-alias"))
-                TextField("SSH Port (optional)", text: $draft.port, prompt: Text("Leave blank to use ~/.ssh/config"))
-                TextField("SSH Username (optional)", text: $draft.sshUser, prompt: Text("Leave blank if configured by SSH alias"))
-                TextField("Slurm Username", text: $draft.slurmUser, prompt: Text("Used by squeue and sacct"))
-                Stepper("History: \(draft.historyDays) days", value: $draft.historyDays, in: 1...365)
+                Section("Connection") {
+                    TextField("Profile name", text: Binding(get: { draft.profileName ?? "" }, set: { draft.profileName = $0 }))
+                    TextField("SSH Host or Alias", text: $draft.host, prompt: Text("hpc.example.edu or cluster-alias"))
+                    TextField("SSH Port (optional)", text: $draft.port, prompt: Text("Leave blank to use ~/.ssh/config"))
+                    TextField("SSH Username (optional)", text: $draft.sshUser, prompt: Text("Leave blank if configured by SSH alias"))
+                    TextField("Slurm Username", text: $draft.slurmUser, prompt: Text("Used by squeue and sacct"))
+                    TextField("Slurm account (optional)", text: Binding(get: { draft.account ?? "" }, set: { draft.account = $0 }), prompt: Text("Leave blank for all your accounts"))
+                    Stepper("History: \(draft.historyDays) days", value: $draft.historyDays, in: 1...365)
+                }
+                Section("Storage & quota (optional)") {
+                    Text("Home capacity is included automatically. Add up to 8 absolute remote paths, one per line. No recursive scans.").font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: Binding(get: { draft.storagePaths ?? "" }, set: { draft.storagePaths = $0 })).font(.system(.body, design: .monospaced)).frame(height: 70)
+                    TextField("Lustre quota mount", text: Binding(get: { draft.quotaMount ?? "" }, set: { draft.quotaMount = $0 }), prompt: Text("Blank disables quota; e.g. /scratch"))
+                    TextField("Quota group", text: Binding(get: { draft.quotaGroup ?? "" }, set: { draft.quotaGroup = $0 }), prompt: Text("Blank uses SSH user's primary group"))
+                }
+                Section("Optional job registry") {
+                    TextField("Local registry TSV", text: Binding(get: { draft.registryPath ?? "" }, set: { draft.registryPath = $0 }), prompt: Text("Blank disables integration"))
+                    TextField("Registry system label", text: Binding(get: { draft.registrySystem ?? "" }, set: { draft.registrySystem = $0 }), prompt: Text("Match system column; blank matches unlabeled rows"))
+                    Text("Registry must belong to this connection/account; do not reuse IDs across clusters. Rates, annotations and snapshots are stored separately for each connection/account.").font(.caption).foregroundStyle(.secondary)
+                }
             }
             .formStyle(.grouped)
 
             HStack {
-                Text("Refresh runs read-only squeue and sacct commands on the login node.")
+                Text("Refresh runs read-only Slurm, df and quota queries. No directory scans.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Save & Refresh") {
-                    store.saveSettings(draft)
-                    dismiss()
-                    store.refresh()
+                    if store.saveSettings(draft) { dismiss(); store.refresh() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isComplete)
+                .disabled(!draft.isComplete || store.isRefreshing)
             }
         }
         .padding(24)
-        .frame(width: 570)
+        .frame(width: 680, height: 710)
     }
 }
 
@@ -698,6 +854,11 @@ struct JobDetailView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         DetailValue(label: "Purpose", value: job.displayPurpose)
                         DetailValue(label: "Project", value: job.project)
+                        DetailValue(label: "Conversation", value: job.displayConversation)
+                        DetailValue(label: "Codex Thread ID", value: job.displayThreadID, monospaced: true)
+                        DetailValue(label: "Route", value: job.displayRoute)
+                        DetailValue(label: "Task Type", value: job.displayTaskType)
+                        DetailValue(label: "Registry Last Updated", value: job.displayRegistryUpdatedAt)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(4)
@@ -730,6 +891,16 @@ struct JobDetailView: View {
                     .padding(4)
                 }
 
+                if let cost = job.gpuCost, cost.hasGPU {
+                    GroupBox("GPU Cost Estimate") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            DetailValue(label: "Allocated / requested GPU card-hours", value: String(format: "%.2f h", cost.gpuHours))
+                            DetailValue(label: "Estimated GPU fee", value: cost.costText)
+                            if cost.incomplete { Text("Some GPU time or rates are unavailable; estimate is incomplete.").font(.caption).foregroundStyle(.orange) }
+                            Text("Sum across array members. Based on reported elapsed time and known allocation (request fallback). Not an official invoice.").font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+                    }
+                }
                 GroupBox("File Locations") {
                     VStack(alignment: .leading, spacing: 16) {
                         DetailValue(label: "Input", value: job.displayInputPath, monospaced: true)
@@ -788,8 +959,8 @@ struct JobTableView: View {
                 .width(min: 82, ideal: 130, max: 190)
                 TableColumn("Purpose", value: \.displayPurpose)
                     .width(min: 175, ideal: 260)
-                TableColumn("Project", value: \.project)
-                    .width(min: 150, ideal: 210)
+                TableColumn("Conversation", value: \.displayConversation)
+                    .width(min: 150, ideal: 220)
                 TableColumn("Submit / Start", value: \.displaySubmitOrStart)
                     .width(min: 125, ideal: 145, max: 170)
                 TableColumn("Elapsed", value: \.elapsed)
@@ -834,6 +1005,7 @@ struct ContentView: View {
     @State private var searchText = ""
     @State private var tableMode: TableMode = .overview
     @State private var showSettings = false
+    @State private var showResources = false
     @State private var showTagManager = false
     @State private var showModeHelp = false
     @State private var sortOrder = [KeyPathComparator(\Job.submitOrStart, order: .reverse)]
@@ -841,6 +1013,8 @@ struct ContentView: View {
     private var activeTitle: String {
         switch selection {
         case .status(let filter): return filter.title
+        case .conversation(let id):
+            return store.conversationGroups.first(where: { $0.id == id })?.name ?? "Conversation"
         case .focus: return "Special Focus"
         case .tag(let id): return store.tags.first(where: { $0.id == id })?.name ?? "Tag"
         }
@@ -851,12 +1025,14 @@ struct ContentView: View {
             let listMatches: Bool
             switch selection {
             case .status(let filter): listMatches = filter == .all || job.filters.contains(filter.rawValue)
+            case .conversation(let id): listMatches = job.conversationKey == id
             case .focus: listMatches = store.isFocused(job)
             case .tag(let id): listMatches = store.annotation(for: job.jobID).tagIDs.contains(id)
             }
             let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let searchable = [
                 job.jobID, job.jobName, job.displayPurpose, job.project,
+                job.displayConversation, job.displayThreadID, job.displayRoute, job.displayTaskType,
                 job.user, job.partition, job.qos, job.arrayTasks, job.nodeOrReason,
                 job.projectPath, job.inputPath, job.outputPath, job.scriptPath,
                 store.note(for: job), store.tags(for: job).map(\.name).joined(separator: " ")
@@ -882,6 +1058,18 @@ struct ContentView: View {
                                 .tag(SidebarSelection.status(item))
                         }
                     }
+                    Section("Conversations") {
+                        ForEach(store.conversationGroups) { group in
+                            Label(
+                                group.name,
+                                systemImage: group.id == "__unregistered__"
+                                    ? "questionmark.bubble"
+                                    : "bubble.left.and.bubble.right"
+                            )
+                            .badge(group.count)
+                            .tag(SidebarSelection.conversation(group.id))
+                        }
+                    }
                     Section("Task Lists") {
                         Label("Special Focus", systemImage: "star.fill")
                             .foregroundStyle(.yellow)
@@ -901,6 +1089,8 @@ struct ContentView: View {
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
+                    Button("GPU Costs & Storage", systemImage: "chart.bar.xaxis") { showResources = true }
+                        .buttonStyle(.plain).foregroundStyle(.tint)
                     Button("Manage Tags", systemImage: "tag") {
                         showTagManager = true
                     }
@@ -911,13 +1101,19 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.tint)
-                    Text("Local metadata: purpose and paths")
+                    Button("Open Unified Registry", systemImage: "list.bullet.rectangle") {
+                        store.openRegistry()
+                    }
+                    .disabled(store.registryURL == nil)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tint)
+                    Text(store.registryURL == nil ? "Optional registry: not configured" : "Unified registry: conversations, routes and paths")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 .padding(14)
             }
-            .navigationTitle("HPC Jobs")
+            .navigationTitle(store.settings.isComplete ? store.settings.displayName : "HPC Jobs")
             .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 260)
         } content: {
             VStack(spacing: 0) {
@@ -931,6 +1127,7 @@ struct ContentView: View {
                     .padding(10)
                     .background(Color.red.opacity(0.08))
                 }
+                if let note = store.resources?.metadataNote { Text(note).font(.caption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(8) }
                 HStack {
                     Picker("Table Mode", selection: $tableMode) {
                         ForEach(TableMode.allCases) { mode in
@@ -1008,7 +1205,7 @@ struct ContentView: View {
                     .keyboardShortcut("r", modifiers: .command)
                     Button("Connection Settings", systemImage: "gearshape") {
                         showSettings = true
-                    }
+                    }.disabled(store.isRefreshing)
                 }
             }
         } detail: {
@@ -1026,8 +1223,15 @@ struct ContentView: View {
             if store.hasValidSettings { store.initialRefresh() }
             else { showSettings = true }
         }
+        .onChange(of: store.settings.identity) { _, _ in
+            selectedJobID = nil
+            selection = .status(.all)
+        }
         .sheet(isPresented: $showSettings) {
             ConnectionSettingsView(store: store)
+        }
+        .sheet(isPresented: $showResources) {
+            ResourceDashboardView(store: store)
         }
         .sheet(isPresented: $showTagManager) {
             TagManagerView(store: store)
@@ -1036,6 +1240,7 @@ struct ContentView: View {
 }
 
 
+#if !MONITOR_TEST
 @main
 struct HPCTaskMonitorApp: App {
     var body: some Scene {
@@ -1048,3 +1253,5 @@ struct HPCTaskMonitorApp: App {
         }
     }
 }
+
+#endif

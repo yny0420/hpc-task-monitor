@@ -9,8 +9,21 @@ __pycache__/
 # Local-only legacy terminal monitor
 run_monitor.command
 scripts/hpc_job_monitor.py
-tests/
+tests/*
+!tests/ResourceAccountingTests.swift
+!tests/ProfileTests.swift
 
 # Icon working files; only the final source PNG and ICNS are versioned
 assets/*-preview*.png
 assets/HPC-Task-Monitor-icon-source.png
+
+# Local data and credentials must never be committed
+cluster_profiles.json
+jobs.json
+job_annotations.json
+task_tags.json
+.env
+.env.*
+*.pem
+*.key
+*.log
